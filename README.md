@@ -77,7 +77,7 @@ temp media files, Python caches. All secrets and garbage are listed in
 
 ## Container
 
-The repo ships a distroless `Containerfile`:
+The repo ships a distroless `Dockerfile`:
 
 ```sh
 podman build -t docker.io/d7tun6/blogbot:latest .
