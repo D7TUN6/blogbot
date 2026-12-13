@@ -1,23 +1,10 @@
 #!/usr/bin/env python3
-"""blogbot — превращает новые сообщения Telegram-канала в записи /blog.
+"""Publish new channel messages to the site /blog as .mdx files.
 
-Строго работает через ЛОКАЛЬНЫЙ telegram-bot-api (http://127.0.0.1:8082),
-никаких обращений к api.telegram.org. Для каждого нового сообщения канала
-(и медиа-альбомов) пишет .mdx в content/mdx/{ru,en}/blog/ через общие
-хелперы blog_common.py — сайт подхватывает записи на лету без пересборки
-(server/lib/mdx-utils.ts читает файлы с диска).
-
-Достаёт отставшие сообщения за время простоя: telegram-bot-api хранит
-непотверждённые апдейты ~24ч, offset после рестартов не форсируется, а
-дедупликация держится на message_id в state-файле.
-
-Переменные окружения:
-  BLOGBOT_TOKEN       — токен бота (из sops, НЕ в файлы)
-  BLOGBOT_CHANNEL_ID  — канал для чтения (default -1001667272666)
-  BLOGBOT_SITE_ROOT   — корень сайта (default ~/files/mounts/TS480SSD/services/site/d7tun6)
-  BLOGBOT_BOT_API_URL — локальный API (default http://127.0.0.1:8082)
-  BLOGBOT_STATE       — файл состояния (default ./blogbot-state.json)
-  BLOGBOT_TMP         — каталог загрузок временных файлов (default ./tmp)
+Works only through the local telegram-bot-api; missed messages are
+re-read on start and deduplicated by message_id in the state file.
+Env: BLOGBOT_TOKEN, BLOGBOT_CHANNEL_ID, BLOGBOT_SITE_ROOT,
+BLOGBOT_BOT_API_URL, BLOGBOT_STATE, BLOGBOT_TMP (see README).
 """
 
 from __future__ import annotations
@@ -40,18 +27,20 @@ SITE_ROOT = Path(os.environ.get("BLOGBOT_SITE_ROOT", "/home/d7tun6/files/mounts/
 sys.path.insert(0, str(SITE_ROOT / "scripts"))
 import blog_common as bc  # noqa: E402
 
+sys.path.insert(0, str(BOT_DIR.parent))
+from botcommon import FORCE_REPLY, stats_message  # noqa: E402
+
 CHANNEL_ID = int(os.environ.get("BLOGBOT_CHANNEL_ID", "-1001667272666"))
 API_URL = os.environ.get("BLOGBOT_BOT_API_URL", "http://127.0.0.1:8082").rstrip("/")
 STATE_FILE = Path(os.environ.get("BLOGBOT_STATE", str(BOT_DIR / "blogbot-state.json")))
 TMP_DIR = Path(os.environ.get("BLOGBOT_TMP", str(BOT_DIR / "tmp")))
 
-from telegram import Update  # noqa: E402
-from telegram.ext import Application, ContextTypes, MessageHandler  # noqa: E402
+from telegram import BotCommand, Update  # noqa: E402
+from telegram.ext import Application, ContextTypes, MessageHandler, filters  # noqa: E402
 from telegram.ext.filters import Chat  # noqa: E402
 from telegram.request import HTTPXRequest  # noqa: E402
 
 
-# ── внутреннее состояние ─────────────────────────────────────────
 class BotState:
     def __init__(self) -> None:
         self.seen: dict[int, str] = {}
@@ -83,7 +72,6 @@ class BotState:
 ST = BotState()
 
 
-# ── entity/текст (Bot API → export-style) ────────────────────────
 def _entities(text: str, entities) -> list[dict]:
     if not text:
         return []
@@ -115,7 +103,6 @@ def _entities(text: str, entities) -> list[dict]:
     return out
 
 
-# ── медиа (Bot API → упрощённый dict) ────────────────────────────
 def pick_medium(message) -> dict | None:
     if message.photo:
         size = max(message.photo, key=lambda s: s.file_size or 0)
@@ -244,7 +231,6 @@ async def render_media(bot, media: list[dict], unix: int, photos_only: bool) -> 
     return out
 
 
-# ── фильтры (зеркалят scripts/tg-blog-import.py) ─────────────────
 def skip_reason(plain: str, has_media: bool) -> str | None:
     strip_links = re.sub(r"https?://\S+|www\.\S+", "", plain).strip()
     if has_media and len(plain) < 8 and strip_links == "":
@@ -332,6 +318,20 @@ async def publish_messages(bot, msgs: list, media: list[dict]) -> None:
     print(f"[blogbot] post {slug} <- {first.message_id} ({kind})", flush=True)
 
 
+async def on_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+    parts = msg.text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].split("@")[0].lower()
+    if cmd == "/force":
+        await msg.reply_text(FORCE_REPLY)
+    elif cmd == "/stats":
+        await msg.reply_text(stats_message("blogbot"))
+
+
 async def on_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     if not msg:
@@ -403,6 +403,13 @@ def main() -> int:
         # asyncio.create_task (не application.create_task): флашер работает
         # сразу после запуска event loop'а без PTB-прочих предупреждений
         asyncio.get_running_loop().create_task(album_flusher(application))
+        try:
+            await application.bot.set_my_commands([
+                BotCommand("force", "все боты пишут мяу"),
+                BotCommand("stats", "статистика бота"),
+            ])
+        except Exception as exc:
+            print(f"[blogbot] set_my_commands failed: {exc}", flush=True)
 
     app = (
         Application.builder()
@@ -413,6 +420,7 @@ def main() -> int:
         .build()
     )
     app.add_handler(MessageHandler(Chat(CHANNEL_ID), on_update))
+    app.add_handler(MessageHandler(filters.COMMAND & ~Chat(CHANNEL_ID), on_command))
 
     print(f"[blogbot] start: poller={API_URL}, channel={CHANNEL_ID}, site={SITE_ROOT}", flush=True)
     app.run_polling(allowed_updates=[Update.CHANNEL_POST, Update.MESSAGE],

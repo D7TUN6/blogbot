@@ -73,3 +73,16 @@ The bot token is passed **only** through the `BLOGBOT_TOKEN` environment
 variable (from sops). The repository never contains: `.env`, the state file,
 temp media files, Python caches. All secrets and garbage are listed in
 `.gitignore`.
+
+
+## Container
+
+The repo ships a distroless `Containerfile`:
+
+```sh
+podman build -t docker.io/d7tun6/blogbot:latest .
+podman run --rm --userns=keep-id -v ./userdata:/data docker.io/d7tun6/blogbot:latest
+```
+
+Code in the image is read-only at runtime; state lives in the `/data` mount.
+Mount the site tree at /site (read-write for content/mdx and public/media/blog) and userdata at /data for state and temp files.
